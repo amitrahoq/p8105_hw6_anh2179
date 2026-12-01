@@ -1,0 +1,287 @@
+---
+title: "p8105_hw6_anh2179"
+output: github_document
+date: "2026-12-01"
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(modelr)
+library(mgcv)
+library(p8105.datasets)
+set.seed(1)
+```
+
+
+## Problem 1
+
+### Import and tidy
+
+```{r p1_import, message = FALSE, warning = FALSE}
+homicide_df =
+  read_csv("data/homicide-data.csv") |>
+  mutate(
+    city_state = str_c(city, ", ", state),
+    resolved = as.numeric(disposition == "Closed by arrest"),
+    victim_age = as.numeric(victim_age)) |>
+  filter(
+    !city_state %in% c("Dallas, TX", "Phoenix, AZ", "Kansas City, MO", "Tulsa, AL"),
+    victim_race %in% c("White", "Black")) |>
+  mutate(victim_race = fct_relevel(victim_race, "White")) |>
+  select(city_state, resolved, victim_age, victim_race, victim_sex)
+```
+
+The tidy dataset has `r nrow(homicide_df)` homicides from `r n_distinct(homicide_df$city_state)` cities. Each row is one homicide, with the city, whether it was solved, and the victim's age, race and sex.
+
+### Baltimore
+
+```{r p1_baltimore}
+baltimore_fit =
+  homicide_df |>
+  filter(city_state == "Baltimore, MD") |>
+  glm(resolved ~ victim_age + victim_sex + victim_race, data = _, family = binomial())
+
+baltimore_or_df =
+  baltimore_fit |>
+  broom::tidy() |>
+  filter(term == "victim_sexMale") |>
+  mutate(
+    OR = exp(estimate),
+    ci_lower = exp(estimate - 1.96 * std.error),
+    ci_upper = exp(estimate + 1.96 * std.error)) |>
+  select(term, OR, ci_lower, ci_upper)
+
+baltimore_or_df |>
+  knitr::kable(digits = 3)
+```
+
+In Baltimore, the adjusted odds of a homicide being solved for male victims are `r baltimore_or_df |> pull(OR) |> round(3)` times the odds for female victims, keeping age and race fixed (95% CI `r baltimore_or_df |> pull(ci_lower) |> round(3)` to `r baltimore_or_df |> pull(ci_upper) |> round(3)`). Homicides of male victims are less likely to be solved.
+
+### All cities
+
+```{r p1_all_cities}
+city_or_df =
+  homicide_df |>
+  nest(data = -city_state) |>
+  mutate(
+    models = map(data, \(df) glm(resolved ~ victim_age + victim_sex + victim_race, data = df, family = binomial())),
+    results = map(models, broom::tidy)) |>
+  select(-data, -models) |>
+  unnest(results) |>
+  filter(term == "victim_sexMale") |>
+  mutate(
+    OR = exp(estimate),
+    ci_lower = exp(estimate - 1.96 * std.error),
+    ci_upper = exp(estimate + 1.96 * std.error)) |>
+  select(city_state, OR, ci_lower, ci_upper)
+
+city_or_df |>
+  knitr::kable(digits = 3)
+```
+
+### Plot
+
+```{r p1_plot, fig.width = 8, fig.height = 10}
+city_or_df |>
+  mutate(city_state = fct_reorder(city_state, OR)) |>
+  ggplot(aes(x = OR, y = city_state)) +
+  geom_point() +
+  geom_errorbar(aes(xmin = ci_lower, xmax = ci_upper), width = 0.3) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "red") +
+  labs(
+    title = "Adjusted OR for solving homicides, male vs female victims",
+    x = "Adjusted odds ratio (95% CI)",
+    y = "City") +
+  theme(text = element_text(size = 12))
+```
+
+In most cities the estimated OR is below 1, so homicides with male victims are less likely to be solved than homicides with female victims after adjusting for age and race. The lowest OR is in `r city_or_df |> filter(OR == min(OR)) |> pull(city_state)` (`r city_or_df |> pull(OR) |> min() |> round(2)`) and the highest is in `r city_or_df |> filter(OR == max(OR)) |> pull(city_state)` (`r city_or_df |> pull(OR) |> max() |> round(2)`). The CI excludes 1 in `r city_or_df |> filter(ci_upper < 1 | ci_lower > 1) |> nrow()` of `r nrow(city_or_df)` cities. Cities near the top of the plot, where the OR is near or above 1, tend to have very wide CIs, likely because they have few homicides with female victims, so those estimates are not precise.
+
+
+## Problem 2
+
+### Import
+
+```{r p2_import}
+data("weather_df")
+
+central_park_df =
+  weather_df |>
+  filter(name == "CentralPark_NY") |>
+  select(tmax, tmin, prcp) |>
+  drop_na()
+```
+
+### Bootstrap
+
+```{r p2_bootstrap}
+boot_results_df =
+  central_park_df |>
+  modelr::bootstrap(n = 5000) |>
+  mutate(
+    models = map(strap, \(df) lm(tmax ~ tmin + prcp, data = df)),
+    glance = map(models, broom::glance),
+    tidy = map(models, broom::tidy),
+    r_squared = map_dbl(glance, \(df) pull(df, r.squared)),
+    beta_ratio = map_dbl(tidy, \(df) {
+      b1 = df |> filter(term == "tmin") |> pull(estimate)
+      b2 = df |> filter(term == "prcp") |> pull(estimate)
+      b1 / b2
+    })) |>
+  select(.id, r_squared, beta_ratio)
+```
+
+### R-squared plot
+
+```{r p2_r_squared_plot}
+boot_results_df |>
+  ggplot(aes(x = r_squared)) +
+  geom_density() +
+  labs(
+    title = "Bootstrap distribution of R-squared",
+    x = "Estimated R-squared",
+    y = "Density")
+```
+
+The distribution of r̂² is unimodal and roughly symmetric, centered around `r boot_results_df |> pull(r_squared) |> mean() |> round(3)` with standard deviation `r boot_results_df |> pull(r_squared) |> sd() |> round(4)`. tmin and prcp together explain most of the variation in tmax, and this is stable across bootstrap samples.
+
+### β̂1 / β̂2 plot
+
+```{r p2_beta_ratio_plot}
+boot_results_df |>
+  filter(
+    beta_ratio > quantile(beta_ratio, 0.01),
+    beta_ratio < quantile(beta_ratio, 0.99)) |>
+  ggplot(aes(x = beta_ratio)) +
+  geom_density() +
+  labs(
+    title = "Bootstrap distribution of beta1 / beta2 (middle 98%)",
+    x = "Estimated tmin coefficient / prcp coefficient",
+    y = "Density")
+```
+
+The distribution of β̂1/β̂2 is very different. Its median is `r boot_results_df |> pull(beta_ratio) |> median() |> round(1)`, it is skewed, and its tails are extremely long: the values range from `r boot_results_df |> pull(beta_ratio) |> min() |> round(0)` to `r boot_results_df |> pull(beta_ratio) |> max() |> round(0)`. For readability, the plot shows only the middle 98% of estimates. The prcp coefficient (β̂2) is very close to 0 and sometimes changes sign across bootstrap samples, so dividing by it makes the ratio unstable. This is a quantity where a bootstrap is useful, since its sampling distribution is far from normal.
+
+### Confidence intervals
+
+```{r p2_ci}
+boot_ci_df =
+  boot_results_df |>
+  pivot_longer(
+    r_squared:beta_ratio,
+    names_to = "quantity",
+    values_to = "estimate") |>
+  group_by(quantity) |>
+  summarize(
+    ci_lower = quantile(estimate, 0.025),
+    ci_upper = quantile(estimate, 0.975))
+
+boot_ci_df |>
+  knitr::kable(digits = 3)
+```
+
+The 95% CI for r̂² is `r boot_ci_df |> filter(quantity == "r_squared") |> pull(ci_lower) |> round(3)` to `r boot_ci_df |> filter(quantity == "r_squared") |> pull(ci_upper) |> round(3)`, and the 95% CI for β̂1/β̂2 is `r boot_ci_df |> filter(quantity == "beta_ratio") |> pull(ci_lower) |> round(2)` to `r boot_ci_df |> filter(quantity == "beta_ratio") |> pull(ci_upper) |> round(2)`.
+
+
+## Problem 3
+
+### Import and tidy
+
+```{r p3_import, message = FALSE}
+birthweight_df =
+  read_csv("data/birthweight.csv") |>
+  janitor::clean_names() |>
+  mutate(
+    babysex = factor(babysex, levels = c(1, 2), labels = c("male", "female")),
+    frace = factor(frace, levels = c(1, 2, 3, 4, 8, 9),
+                   labels = c("white", "black", "asian", "puerto rican", "other", "unknown")),
+    mrace = factor(mrace, levels = c(1, 2, 3, 4, 8),
+                   labels = c("white", "black", "asian", "puerto rican", "other")),
+    malform = factor(malform, levels = c(0, 1), labels = c("absent", "present")))
+
+birthweight_df |>
+  summarize(across(everything(), \(x) sum(is.na(x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "n_missing") |>
+  filter(n_missing > 0)
+```
+
+The dataset has `r nrow(birthweight_df)` children and `r ncol(birthweight_df)` variables, with `r sum(is.na(birthweight_df))` missing values. babysex, frace, mrace and malform are converted from numeric codes to factors.
+
+### Proposed model
+
+```{r p3_my_model}
+my_mod = lm(bwt ~ babysex + gaweeks + mrace + momage + ppbmi + wtgain + smoken + parity, data = birthweight_df)
+
+my_mod |>
+  broom::tidy() |>
+  knitr::kable(digits = 3)
+```
+
+I chose predictors based on a hypothesized structure for what drives birthweight, using factors known before or during pregnancy rather than measurements of the baby at birth (head circumference and length are basically other measures of size, so they are left out here). Gestational age is the main determinant of birthweight. Baby's sex is included because boys tend to weigh more. Mother's race, age, pre-pregnancy BMI, weight gain and parity describe the mother and her pregnancy, and smoking is a known risk factor for low birthweight. The model has an adjusted R² of `r my_mod |> broom::glance() |> pull(adj.r.squared) |> round(3)`.
+
+### Residuals vs fitted values
+
+```{r p3_resid_plot}
+birthweight_df |>
+  add_predictions(my_mod) |>
+  add_residuals(my_mod) |>
+  ggplot(aes(x = pred, y = resid)) +
+  geom_point(alpha = .3) +
+  geom_hline(yintercept = 0, color = "red") +
+  labs(
+    title = "Residuals vs fitted values for proposed model",
+    x = "Fitted birthweight (grams)",
+    y = "Residual (grams)")
+```
+
+The residuals are mostly centered around 0 with fairly constant spread across fitted values. There are a few large negative residuals at low fitted values, which are very small babies the model does not predict well.
+
+### Cross validation
+
+```{r p3_cv}
+cv_df =
+  crossv_mc(birthweight_df, 100) |>
+  mutate(
+    train = map(train, as_tibble),
+    test = map(test, as_tibble))
+
+cv_df =
+  cv_df |>
+  mutate(
+    my_mod = map(train, \(df) lm(bwt ~ babysex + gaweeks + mrace + momage + ppbmi + wtgain + smoken + parity, data = df)),
+    main_mod = map(train, \(df) lm(bwt ~ blength + gaweeks, data = df)),
+    interaction_mod = map(train, \(df) lm(bwt ~ bhead * blength * babysex, data = df))) |>
+  mutate(
+    rmse_my = map2_dbl(my_mod, test, \(mod, df) rmse(model = mod, data = df)),
+    rmse_main = map2_dbl(main_mod, test, \(mod, df) rmse(model = mod, data = df)),
+    rmse_interaction = map2_dbl(interaction_mod, test, \(mod, df) rmse(model = mod, data = df)))
+```
+
+### RMSE plot
+
+```{r p3_rmse_plot}
+rmse_df =
+  cv_df |>
+  select(starts_with("rmse")) |>
+  pivot_longer(
+    everything(),
+    names_to = "model",
+    values_to = "rmse",
+    names_prefix = "rmse_") |>
+  mutate(model = fct_inorder(model))
+
+rmse_df |>
+  ggplot(aes(x = model, y = rmse)) +
+  geom_violin() +
+  labs(
+    title = "Cross-validated prediction error",
+    x = "Model",
+    y = "RMSE (grams)")
+
+rmse_df |>
+  group_by(model) |>
+  summarize(mean_rmse = mean(rmse)) |>
+  knitr::kable(digits = 1)
+```
+
+The model with head circumference, length, sex and all interactions has the lowest prediction error (mean RMSE `r rmse_df |> filter(model == "interaction") |> pull(rmse) |> mean() |> round(1)`), followed by the main effects model with length and gestational age (`r rmse_df |> filter(model == "main") |> pull(rmse) |> mean() |> round(1)`). My proposed model has the highest error (`r rmse_df |> filter(model == "my") |> pull(rmse) |> mean() |> round(1)`). This makes sense because head circumference and length are measured at birth and are very closely tied to birthweight, while my model only uses information about the mother and pregnancy. If the goal is prediction, the interaction model is best; my model is more useful for understanding which pregnancy factors are associated with birthweight.
