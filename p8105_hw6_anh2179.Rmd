@@ -2,6 +2,7 @@
 title: "p8105_hw6_anh2179"
 output: github_document
 date: "2026-12-01"
+author: "Amitra Hoq"
 ---
 
 ```{r setup, include=FALSE}
